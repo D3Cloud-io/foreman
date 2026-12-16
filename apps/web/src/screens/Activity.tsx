@@ -19,6 +19,7 @@ import {
 } from '@d3cloud/ui';
 import { foreman, type CommitRow } from '../lib/api';
 import { useAsync } from '../lib/useAsync';
+import { BulkRuling } from '../components/BulkRuling';
 import { ProjectHeader } from '../components/ProjectHeader';
 import { useMutate } from '../lib/mutate';
 import { daysAgo, formatDate, formatDateTime } from '../lib/text';
@@ -42,6 +43,8 @@ const SOURCE_LABEL: Record<string, string> = {
 export function Activity({ code }: { code: string }) {
   const [filter, setFilter] = useState<'proposed' | 'none' | 'confirmed' | 'any'>('proposed');
   const commits = useAsync(() => foreman.commits(code, filter), [code, filter]);
+  // The queue's counts by source, for ruling on it whole (FRM-T-033).
+  const waiting = useAsync(() => foreman.attributionCounts(null, code), [code]);
   const ci = useAsync(() => foreman.ci(code), [code]);
   const cadence = useAsync(() => foreman.cadence(code), [code]);
   const deployments = useAsync(() => foreman.deployments(code), [code]);
@@ -62,7 +65,7 @@ export function Activity({ code }: { code: string }) {
       subject: `${sha.slice(0, 7)} → ${task}`,
       run: () => call(code, sha, task),
       message: () => `${sha.slice(0, 7)} ${confirm ? 'confirmed as' : 'rejected for'} ${task}`,
-      refresh: commits.refresh,
+      refresh: () => { commits.refresh(); waiting.refresh(); },
       // The sidebar's "Activity, N waiting for review" changed with this answer.
       signals: true,
       // Undo puts the proposal back (FRM-T-18.14): the commit_task link and its confirmed flag.
@@ -171,6 +174,15 @@ export function Activity({ code }: { code: string }) {
           />
         </FormField>
       </FilterBar>
+
+      {filter === 'proposed' && waiting.state.status === 'ready' ? (
+        <BulkRuling
+          scope={{ project: code }}
+          bySource={waiting.state.value.bySource}
+          where={code}
+          onDone={() => { commits.refresh(); waiting.refresh(); }}
+        />
+      ) : null}
 
       {failure === null ? null : (
         <Alert tone="danger" title="That was not recorded" dynamic>

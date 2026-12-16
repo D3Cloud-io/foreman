@@ -23,6 +23,7 @@ import {
   type LinkRows,
   type ResolvedLink,
 } from './links.js';
+import { ATTRIBUTION_BATCH } from './attribution.js';
 import { afterSectionUndo } from './documents.js';
 import { rollupAfter } from './rollup.js';
 
@@ -312,6 +313,9 @@ async function undoEvent(
       throw new Error('a dry run of a reorder finished without a verdict');
     });
   }
+
+  // A bulk ruling (FRM-T-033): recorded on the project, but what changed is every row it names.
+  if (after?.['event'] === ATTRIBUTION_BATCH) return undoAttributionBatch(db, actor, event, dryRun);
 
   // A confirm or a reject of an attribution (FRM-T-18.14): recorded on the commit, but what changed
   // is the commit_task row, so that row is what is put back.
@@ -725,6 +729,151 @@ async function undoAttribution(
       auditEventIds: [reversalId],
     };
   });
+}
+
+/** The fields a ruling writes, and so the ones undoing a bulk ruling puts back. */
+const RULING_STATE = ['confirmed', 'confirmedAt', 'confirmedBy', 'rejectedAt'] as const;
+
+/**
+ * Reverse a bulk ruling (FRM-T-033): every row it decided that nothing has touched since.
+ *
+ * The same rule as one undone attribution, applied row by row — a row ruled on again since, or
+ * whose task was deleted, is left as it is and counted, never overwritten — but in one
+ * transaction, so a batch of a thousand is one request and not a thousand. Each row put back gets
+ * its own reversal on its commit, so a commit's history says it went back; the rows' events are
+ * marked undone by the batch's reversal. Refused only when there is nothing left to put back.
+ */
+async function undoAttributionBatch(
+  db: Db,
+  actor: Actor,
+  event: AuditEventRow,
+  dryRun: boolean,
+): Promise<UndoResult> {
+  const after = event.after as Record<string, unknown>;
+  const ids = Array.isArray(after['eventIds'])
+    ? after['eventIds'].filter((id): id is string => typeof id === 'string')
+    : [];
+
+  return db.$transaction(
+    async (tx) => {
+      if (!dryRun) {
+        const claimed = await tx.auditEvent.updateMany({
+          where: { id: event.id, undoneAt: null },
+          data: { undoneAt: new Date() },
+        });
+        if (claimed.count === 0) throw new Conflict('that change has already been undone');
+      }
+
+      const children = await tx.auditEvent.findMany({ where: { id: { in: ids }, undoneAt: null } });
+      const pairs = children.flatMap((child) => {
+        const a = child.after as Record<string, unknown> | null;
+        const commitId = a?.['commitId'];
+        const taskId = a?.['taskId'];
+        return typeof commitId === 'string' && typeof taskId === 'string' ? [{ child, commitId, taskId }] : [];
+      });
+
+      if (!dryRun && pairs.length > 0) {
+        await tx.$queryRaw`
+          SELECT 1 FROM commit_task
+          WHERE (commit_id, task_id) IN (
+            SELECT * FROM unnest(${pairs.map((p) => p.commitId)}::uuid[], ${pairs.map((p) => p.taskId)}::uuid[])
+          )
+          FOR UPDATE`;
+      }
+
+      const current = new Map<string, Record<string, unknown>>();
+      for (let i = 0; i < pairs.length; i += 400) {
+        const part = pairs.slice(i, i + 400);
+        const rows = await tx.commitTask.findMany({
+          where: { OR: part.map((p) => ({ commitId: p.commitId, taskId: p.taskId })) },
+          include: { task: { select: { deletedAt: true } } },
+        });
+        for (const { task, ...row } of rows) {
+          if (task.deletedAt === null) current.set(`${row.commitId}:${row.taskId}`, row);
+        }
+      }
+
+      // Whatever moved on since is left alone; the rest goes back.
+      const restorable = pairs.flatMap((pair) => {
+        const now = current.get(`${pair.commitId}:${pair.taskId}`);
+        if (now === undefined) return [];
+        try {
+          assertUnchangedSince(now, pair.child.after as Record<string, unknown> | null);
+        } catch (error) {
+          if (error instanceof Conflict) return [];
+          throw error;
+        }
+        const before = (pair.child.before ?? {}) as Record<string, unknown>;
+        const data: Record<string, unknown> = {};
+        for (const field of RULING_STATE) if (field in before) data[field] = before[field];
+        return [{ ...pair, now, data }];
+      });
+
+      if (restorable.length === 0) {
+        throw new Conflict(
+          'that change cannot be undone: every attribution it decided has been ruled on again, or its task deleted',
+        );
+      }
+      if (dryRun) throw new DryRunPassed();
+
+      // Rows that go back to the same state go back in one statement.
+      const byState = new Map<string, typeof restorable>();
+      for (const row of restorable) {
+        const key = JSON.stringify(row.data);
+        byState.set(key, [...(byState.get(key) ?? []), row]);
+      }
+      for (const rows of byState.values()) {
+        for (let i = 0; i < rows.length; i += 400) {
+          await tx.commitTask.updateMany({
+            where: { OR: rows.slice(i, i + 400).map((r) => ({ commitId: r.commitId, taskId: r.taskId })) },
+            data: rows[0]?.data ?? {},
+          });
+        }
+      }
+
+      const reversalId = await record(tx, {
+        ...actor,
+        action: 'undo',
+        entityType: event.entityType,
+        entityId: event.entityId,
+        ...(event.entityHumanId === null ? {} : { entityHumanId: event.entityHumanId }),
+        before: after,
+        after: {
+          event: ATTRIBUTION_BATCH,
+          restored: restorable.length,
+          leftAlone: ids.length - restorable.length,
+        },
+      });
+      await tx.auditEvent.createMany({
+        data: restorable.map((row) => ({
+          actor: actor.actor,
+          actorKind: actor.actorKind,
+          ...(actor.requestId === undefined ? {} : { requestId: actor.requestId }),
+          action: 'undo' as const,
+          entityType: 'commit' as const,
+          entityId: row.child.entityId,
+          ...(row.child.entityHumanId === null ? {} : { entityHumanId: row.child.entityHumanId }),
+          before: scrub(row.now) as Prisma.InputJsonValue,
+          after: scrub({ ...row.now, ...row.data }) as Prisma.InputJsonValue,
+        })),
+      });
+      await tx.auditEvent.updateMany({
+        where: { id: { in: restorable.map((r) => r.child.id) } },
+        data: { undoneAt: new Date(), undoneByEventId: reversalId },
+      });
+      await tx.auditEvent.update({ where: { id: event.id }, data: { undoneByEventId: reversalId } });
+
+      return {
+        undid: event.id,
+        action: event.action,
+        entityType: event.entityType,
+        entityHumanId: event.entityHumanId,
+        reversalEventId: reversalId,
+        auditEventIds: [reversalId],
+      };
+    },
+    { timeout: 120_000, maxWait: 10_000 },
+  );
 }
 
 /**

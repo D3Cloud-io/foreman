@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { type ActorKind, type AttributionSource, type AuditAction, TaskStatus } from '../enums.js';
+import { type ActorKind, AttributionSource, type AuditAction, TaskStatus } from '../enums.js';
 import { AnyId, HumanId, ProjectCode } from '../ids.js';
 import { GroupArg } from './groups.js';
 
@@ -210,6 +210,44 @@ export interface ProposedAttributionsResponse {
   readonly nextCursor: null;
   /** The whole matching set, not the page — the same count each project's brief reports. */
   readonly total: number;
+  /**
+   * The whole set split by how it was proposed (FRM-T-033): a cited ID and a file overlap are not
+   * the same strength of guess, and a bulk ruling is offered for each on its own.
+   */
+  readonly bySource: Readonly<Record<AttributionSource, number>>;
+}
+
+/**
+ * `POST /api/attributions/bulk`: rule on every proposal in a scope at once (FRM-T-033).
+ *
+ * **Scoped and filtered, never "everything" by accident.** A project, a group (an unknown one is a
+ * 404, as everywhere, FRM-ADR-024) or `everywhere: true` said out loud, and the sources asked for — so "confirm what the message cited" never
+ * also confirms a file overlap, which is a hint and not evidence. Each row is still decided, and
+ * audited, one by one; the answer's one event is the batch, and undoing it puts every row back
+ * that nothing has touched since.
+ */
+export const BulkAttributionInput = z
+  .object({
+    ruling: z.enum(['confirm', 'reject']),
+    sources: z.array(AttributionSource).min(1).max(3),
+    group: GroupArg.optional(),
+    project: ProjectCode.optional(),
+    /** Every project, said out loud — the unscoped review queue. Never the default. */
+    everywhere: z.literal(true).optional(),
+  })
+  .refine((input) => input.group !== undefined || input.project !== undefined || input.everywhere === true, {
+    message: 'name a project or a group, or say everywhere: a bulk ruling is never across everything by default',
+  });
+export type BulkAttributionInput = z.infer<typeof BulkAttributionInput>;
+
+export interface BulkAttributionResult {
+  readonly ruling: 'confirm' | 'reject';
+  /** How many proposals were decided. */
+  readonly count: number;
+  /** The same count, project by project, largest first. */
+  readonly byProject: readonly { readonly code: string; readonly count: number }[];
+  /** One batch event per project — undoing them reverses every row. */
+  readonly auditEventIds: readonly string[];
 }
 
 /**
