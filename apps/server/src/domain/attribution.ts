@@ -1,7 +1,7 @@
-import { parseHumanId, type ProposedAttribution } from '@foreman/shared';
+import { parseHumanId, type BulkAttributionResult, type ProposedAttribution } from '@foreman/shared';
 import { type Db, type Prisma } from '../db.js';
 import type { AttributionSource } from '../generated/prisma/enums.js';
-import { record, type Actor } from './audit.js';
+import { record, scrub, type Actor } from './audit.js';
 import { NotFound } from './errors.js';
 import { codeFilter } from './scope.js';
 
@@ -393,7 +393,7 @@ export async function rejectAttribution(
 export async function proposedAcross(
   db: Db,
   options: { codes?: readonly string[] | undefined; project?: string | undefined; limit: number },
-): Promise<{ items: ProposedAttribution[]; total: number }> {
+): Promise<{ items: ProposedAttribution[]; total: number; bySource: Record<AttributionSource, number> }> {
   const where = {
     confirmed: false,
     rejectedAt: null,
@@ -474,5 +474,169 @@ export async function proposedAcross(
     };
   });
 
-  return { items, total };
+  return { items, total, bySource: await proposedBySource(db, where) };
+}
+
+/** The proposals a `where` admits, counted by how each was proposed — every source named, zeros too. */
+async function proposedBySource(
+  db: Db,
+  where: Prisma.CommitTaskWhereInput,
+): Promise<Record<AttributionSource, number>> {
+  const counts: Record<AttributionSource, number> = { declared: 0, message: 0, file_overlap: 0 };
+  const groups = await db.commitTask.groupBy({ by: ['source'], where, _count: { _all: true } });
+  for (const group of groups) counts[group.source] = group._count._all;
+  return counts;
+}
+
+// ─── Ruling on a whole queue at once (FRM-T-033) ───────────────────────────
+
+/**
+ * The marker a bulk ruling's batch event carries in `after.event`, beside `link` and `reorder`: the
+ * event is recorded on the project, but what it changed is every row its `eventIds` name, so
+ * `undo` reverses those rather than the project.
+ */
+export const ATTRIBUTION_BATCH = 'attribution_batch';
+
+/** What a bulk ruling writes on every row it decides — the same as `confirmAttribution` and `rejectAttribution`. */
+function rulingData(ruling: 'confirm' | 'reject', actor: Actor, at: Date) {
+  return ruling === 'confirm'
+    ? { confirmed: true, confirmedAt: at, confirmedBy: actor.actor, rejectedAt: null }
+    : { confirmed: false, confirmedAt: null, confirmedBy: null, rejectedAt: at };
+}
+
+/** Rows per statement: a few hundred pairs in one `OR` keeps every statement well inside Postgres' limits. */
+const CHUNK = 400;
+
+function chunks<T>(items: readonly T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += CHUNK) out.push(items.slice(i, i + CHUNK));
+  return out;
+}
+
+/**
+ * Confirm or reject every proposal in a scope whose source is one of `sources` (FRM-T-033).
+ *
+ * **It is still a person deciding** (ADR-005): nothing here is inferred, it is a ruling made on a
+ * set the console showed and counted, and each row records who made it exactly as a single confirm
+ * does. What it refuses to be is unscoped by accident: the route insists on a project, a group
+ * or an explicit `everywhere`, and the sources are named, so "confirm what the message cited" cannot sweep up a file overlap.
+ *
+ * **One transaction per project**, so a project's queue is decided whole or not at all and a large
+ * group does not hold one long lock across every project. The rows are locked first, as the single
+ * confirm locks its one, and re-read, so a proposal ruled on by somebody else meanwhile is left as
+ * they left it. Every row gets its own audit event on its commit — the commit's history reads the
+ * same either way — and the project gets one batch event naming them, which is what the answer
+ * returns: one Undo for the lot.
+ */
+export async function bulkRuleAttributions(
+  db: Db,
+  actor: Actor,
+  options: {
+    ruling: 'confirm' | 'reject';
+    sources: readonly AttributionSource[];
+    codes?: readonly string[] | undefined;
+    project?: string | undefined;
+  },
+): Promise<BulkAttributionResult> {
+  const pending = {
+    confirmed: false,
+    rejectedAt: null,
+    source: { in: [...options.sources] },
+    task: { deletedAt: null, project: { deletedAt: null, ...codeFilter(options.codes, options.project) } },
+  } satisfies Prisma.CommitTaskWhereInput;
+
+  const candidates = await db.commitTask.findMany({
+    where: pending,
+    select: { commitId: true, taskId: true, task: { select: { project: { select: { id: true, code: true } } } } },
+  });
+
+  const byProject = new Map<string, { code: string; pairs: { commitId: string; taskId: string }[] }>();
+  for (const row of candidates) {
+    const { id, code } = row.task.project;
+    const entry = byProject.get(id) ?? { code, pairs: [] };
+    entry.pairs.push({ commitId: row.commitId, taskId: row.taskId });
+    byProject.set(id, entry);
+  }
+
+  const decided: { code: string; count: number }[] = [];
+  const auditEventIds: string[] = [];
+
+  for (const [projectId, { code, pairs }] of byProject) {
+    const outcome = await db.$transaction(
+      async (tx) => {
+        const commitIds = pairs.map((p) => p.commitId);
+        const taskIds = pairs.map((p) => p.taskId);
+        await tx.$queryRaw`
+          SELECT 1 FROM commit_task
+          WHERE (commit_id, task_id) IN (SELECT * FROM unnest(${commitIds}::uuid[], ${taskIds}::uuid[]))
+          FOR UPDATE`;
+
+        // Re-read under the lock: only what is still waiting is decided.
+        const rows = (
+          await Promise.all(
+            chunks(pairs).map((part) =>
+              tx.commitTask.findMany({
+                where: { ...pending, OR: part },
+                include: { commit: { select: { sha: true } } },
+              }),
+            ),
+          )
+        ).flat();
+        if (rows.length === 0) return null;
+
+        const at = new Date();
+        const data = rulingData(options.ruling, actor, at);
+        for (const part of chunks(rows)) {
+          await tx.commitTask.updateMany({
+            where: { OR: part.map((row) => ({ commitId: row.commitId, taskId: row.taskId })) },
+            data,
+          });
+        }
+
+        const events = await tx.auditEvent.createManyAndReturn({
+          data: rows.map(({ commit, ...before }) => ({
+            actor: actor.actor,
+            actorKind: actor.actorKind,
+            ...(actor.requestId === undefined ? {} : { requestId: actor.requestId }),
+            action: 'update' as const,
+            entityType: 'commit' as const,
+            entityId: before.commitId,
+            entityHumanId: commit.sha.slice(0, 12),
+            before: scrub(before) as Prisma.InputJsonValue,
+            after: scrub({ ...before, ...data }) as Prisma.InputJsonValue,
+          })),
+          select: { id: true },
+        });
+
+        const batch = await record(tx, {
+          ...actor,
+          action: 'update',
+          entityType: 'project',
+          entityId: projectId,
+          entityHumanId: code,
+          after: {
+            event: ATTRIBUTION_BATCH,
+            ruling: options.ruling,
+            sources: options.sources,
+            count: rows.length,
+            eventIds: events.map((e) => e.id),
+          },
+        });
+        return { count: rows.length, batch };
+      },
+      // A Shipyard-sized queue is a few thousand rows; the default five seconds is for one.
+      { timeout: 120_000, maxWait: 10_000 },
+    );
+    if (outcome === null) continue;
+    decided.push({ code, count: outcome.count });
+    auditEventIds.push(outcome.batch);
+  }
+
+  decided.sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
+  return {
+    ruling: options.ruling,
+    count: decided.reduce((sum, p) => sum + p.count, 0),
+    byProject: decided,
+    auditEventIds,
+  };
 }

@@ -324,3 +324,8 @@
     display: none;
   }
 }
+
+/* Ruling on the whole queue (FRM-T-033): under the count, on its own line. */
+.fm-triage__list-head .fm-bulk-ruling {
+  margin-top: var(--space-8);
+}

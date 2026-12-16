@@ -223,6 +223,16 @@ export function summarize(event: SummarisableEvent): string {
       : `Reordered ${scope}${cause}`;
   }
   if (marker === 'reconcile') return `Coverage cleanup recorded on ${name}`;
+  if (marker === 'attribution_batch') {
+    // A bulk ruling (FRM-T-033), recorded on the project.
+    if (event.action === 'undo') {
+      const restored = typeof after?.['restored'] === 'number' ? after['restored'] : 0;
+      return `Put ${String(restored)} attribution${restored === 1 ? '' : 's'} in ${name} back to waiting`;
+    }
+    const count = typeof after?.['count'] === 'number' ? after['count'] : 0;
+    const verb = after?.['ruling'] === 'reject' ? 'Rejected' : 'Confirmed';
+    return `${verb} ${String(count)} attribution${count === 1 ? '' : 's'} in ${name} at once`;
+  }
 
   if (event.actor.startsWith('rollup via ') && event.action === 'update') {
     const cause = event.actor.slice('rollup via '.length);

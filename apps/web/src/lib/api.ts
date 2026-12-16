@@ -13,6 +13,8 @@ import {
   type AuditEventUndoability,
   type BriefDeployed,
   type BriefEvidence,
+  type BulkAttributionInput,
+  type BulkAttributionResult,
   type Group,
   type GroupAccent,
   type GroupDetail,
@@ -1288,6 +1290,19 @@ export const foreman = {
     api.post<AttributionWrite>(`/api/projects/${code}/attributions/${sha}/confirm`, { task }),
   rejectAttribution: (code: string, sha: string, task: string) =>
     api.post<AttributionWrite>(`/api/projects/${code}/attributions/${sha}/reject`, { task }),
+  /** Rule on every proposal in a scope at once, by source (FRM-T-033). */
+  bulkRuleAttributions: (input: BulkAttributionInput) =>
+    api.post<BulkAttributionResult>('/api/attributions/bulk', input),
+  /** How many proposals wait in a scope, by source — the queue's counts without its rows (FRM-T-033). */
+  attributionCounts: (group: string | null = null, project: string | null = null) =>
+    api.get<ProposedAttributionsResponse>(
+      `/api/attributions?${new URLSearchParams({
+        status: 'proposed',
+        limit: '1',
+        ...(group === null ? {} : { group }),
+        ...(project === null ? {} : { project }),
+      }).toString()}`,
+    ),
   /** Attributions nobody has ruled on, across a scope, newest first (FRM-T-18.7). */
   attributionsAcross: (group: string | null = null, project: string | null = null) =>
     api.get<ProposedAttributionsResponse>(

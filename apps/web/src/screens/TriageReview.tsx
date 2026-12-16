@@ -15,7 +15,8 @@ import {
   Stack,
 } from '@d3cloud/ui';
 import { Check, X } from 'lucide-react';
-import type { ProposedAttribution } from '@foreman/shared';
+import type { AttributionSource, ProposedAttribution } from '@foreman/shared';
+import { BulkRuling, type BulkScope } from '../components/BulkRuling';
 import { foreman } from '../lib/api';
 import { useMutate } from '../lib/mutate';
 import { useAsync, type AsyncHandle } from '../lib/useAsync';
@@ -41,8 +42,8 @@ import { formatDateTime } from '../lib/text';
  * shown as a setting, so the operator always knows why the selection moved. A ruled-on row stays in
  * the list for this visit, dimmed, saying what was decided.
  *
- * **No Undo here.** The server does not yet reverse a commit's attribution (FRM-T-18.14 will), so
- * the toast offers none rather than an Undo that would only be refused.
+ * **Or all of it at once** (FRM-T-033): the list head confirms every cited proposal in the scope,
+ * hints too when asked, or rejects the hints — one Undo for the batch.
  */
 
 export type Ruling = 'confirmed' | 'rejected';
@@ -52,7 +53,10 @@ export interface ReviewItem extends ProposedAttribution {
   readonly decided?: Ruling;
 }
 
-export interface ReviewQueue extends AsyncHandle<{ items: ReviewItem[]; total: number }> {
+export interface ReviewQueue
+  extends AsyncHandle<{ items: ReviewItem[]; total: number; bySource: Readonly<Record<AttributionSource, number>> }> {
+  /** What the queue covers, for ruling on it whole (FRM-T-033). */
+  readonly scope: BulkScope;
   /** Still waiting: the server's whole count, less what was ruled on during this visit. */
   readonly waiting: number;
   readonly decide: (key: string, ruling: Ruling) => void;
@@ -91,11 +95,17 @@ export function checksWords(checks: ProposedAttribution['commit']['checks']): st
 export function useReviewQueue(scope: string | null, project: string | null = null): ReviewQueue {
   const handle = useAsync(async () => {
     const page = await foreman.attributionsAcross(scope, project);
-    return { items: [...page.items] as ReviewItem[], total: page.total };
+    return { items: [...page.items] as ReviewItem[], total: page.total, bySource: page.bySource };
   }, [scope, project]);
   const decided = handle.state.status === 'ready' ? handle.state.value.items.filter((i) => i.decided !== undefined).length : 0;
   return {
     ...handle,
+    scope:
+      scope !== null
+        ? { group: scope, ...(project === null ? {} : { project }) }
+        : project !== null
+          ? { project }
+          : { everywhere: true },
     waiting: handle.state.status === 'ready' ? Math.max(0, handle.state.value.total - decided) : 0,
     decide: (key, ruling) => {
       handle.update((value) => ({
@@ -183,6 +193,12 @@ export function ReviewTab({ search, queue, phrase }: { search: string; queue: Re
       <div className="fm-triage__list-head" aria-live="polite">
         <strong>{queue.waiting} waiting</strong> · attributions proposed and not yet ruled on
         {ruled > 0 ? ` · ${String(ruled)} confirmed this visit` : ''}
+        <BulkRuling
+          scope={queue.scope}
+          bySource={queue.state.value.bySource}
+          where={phrase ?? 'every project'}
+          onDone={queue.refresh}
+        />
       </div>
       <ul className="fm-triage__rows" aria-label="Proposed attributions">
         {items.map((i) => {

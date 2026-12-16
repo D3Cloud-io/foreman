@@ -1,10 +1,10 @@
-import { AttributionsQuery, BuildResultInput, PageQuery, parseHumanId } from '@foreman/shared';
+import { AttributionsQuery, BuildResultInput, BulkAttributionInput, PageQuery, parseHumanId } from '@foreman/shared';
 import { Router } from 'express';
 import { z } from 'zod';
 import { requireAuth, requireScope } from '../auth/middleware.js';
 import type { Db } from '../db.js';
 import { record } from '../domain/audit.js';
-import { confirmAttribution, proposedAcross, rejectAttribution } from '../domain/attribution.js';
+import { bulkRuleAttributions, confirmAttribution, proposedAcross, rejectAttribution } from '../domain/attribution.js';
 import { recordBuildResult } from '../domain/builds.js';
 import { findProject } from '../domain/projects.js';
 import { cadenceFor, ciFor, releaseNotes } from '../domain/reality.js';
@@ -411,7 +411,8 @@ export function realityRoutes(db: Db, registry?: JobRegistry): Router {
  * "what is waiting for me to rule on, anywhere in this family" has no project in it. The guards are
  * on the route, not the router, so mounting it at `/api` puts nothing in front of anyone else's.
  *
- * Confirming and rejecting stay per project, above, where the commit and the task live.
+ * Confirming and rejecting one stay per project, above, where the commit and the task live; a
+ * bulk ruling over a scope is here, beside the queue it empties.
  */
 export function attributionAcrossRoutes(db: Db): Router {
   const router = Router();
@@ -425,12 +426,36 @@ export function attributionAcrossRoutes(db: Db): Router {
       if (query === null) return;
       // An unknown, deleted or `all` group is a 404, never "everyone" (FRM-ADR-024).
       const scope = await resolveScope(db, query.group);
-      const { items, total } = await proposedAcross(db, {
+      const { items, total, bySource } = await proposedAcross(db, {
         codes: scopeCodes(scope),
         project: query.project,
         limit: query.limit,
       });
-      res.json({ items, nextCursor: null, total });
+      res.json({ items, nextCursor: null, total, bySource });
+    }),
+  );
+
+  /**
+   * Rule on a whole queue at once (FRM-T-033): every proposal in a project or a group whose source
+   * is one of those named. Never unscoped by default — the body names a project, a group, or
+   * `everywhere`.
+   */
+  router.post(
+    '/attributions/bulk',
+    requireAuth,
+    requireScope(db, 'write'),
+    handler(async (req, res) => {
+      const body = parseBody(BulkAttributionInput, req, res);
+      if (body === null) return;
+      const scope = await resolveScope(db, body.group);
+      res.json(
+        await bulkRuleAttributions(db, actorOf(req), {
+          ruling: body.ruling,
+          sources: body.sources,
+          codes: scopeCodes(scope),
+          project: body.project,
+        }),
+      );
     }),
   );
 
