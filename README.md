@@ -84,6 +84,8 @@ Two ways for an agent to reach Foreman, with the same tools:
 [`docs/runbooks/`](docs/runbooks) — deploying, backup and restore, importing a vault, the GitHub
 App, and running an innovation-fund board.
 
+Coding agents: start at [`AGENTS.md`](AGENTS.md).
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
